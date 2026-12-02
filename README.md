@@ -11,10 +11,13 @@ Live since 14 Nov 2026, hosted free on FadeHost, deployed from this repo. When c
 - Takes WAX names for the WANT ON THE LIST drop: "Hey Marrow my WAX is yourname.wam", saves Discord ID to WAX name in discord-wallets.json.
 - Passes reward requests to Muse: "Hey Marrow give Tony a reward NFT", Byron only. Marrow logs it in rewards-log.md and replies that it passed it on.
 - Marrow never sends DHC, WAX or NFT itself. No WAX key lives on the host. Muse sends rewards directly from horderewards on their own computer, then reports back.
+- Drop feed: every 5 minutes Marrow reads Byron's own WAX drop contract (hordedrop421) and posts new drops plus sold-out updates to the channel in `drop_feed_channel_id`. Off while that ID is 0. State lives in `/data/drop-feed-state.json` on the host, so a restart never re-posts.
 
 ## Files
 
 - `bot.py` — the bot, discord.py 2.7.1
+- `drop_feed.py` — the drop feed (read-only WAX polling, new-drop + sold-out posts)
+- `test-drop-feed.py` — dry-run the feed against the live chain, posts nothing
 - `config.json` — Byron Discord ID, server ID, allowed channels, reward limits
 - `discord-wallets.json` — Discord user ID to WAX account, filled in as people register. On FadeHost this file lives in /data, so a redeploy does not wipe it. The copy in this repo is only the starter.
 - `prize-pool.json` — prize NFTs, currently example only

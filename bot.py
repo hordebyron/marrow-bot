@@ -47,6 +47,8 @@ from pathlib import Path
 import discord
 from discord.ext import tasks
 
+import drop_feed
+
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
 # FadeHost keeps /data across deploys, repo files do not. Wallets and
@@ -252,6 +254,9 @@ class Marrow(discord.Client):
         save_last_activity()
         if PUZZLE_CHANNEL_ID and not self._idle_puzzle_check.is_running():
             self._idle_puzzle_check.start()
+        # Drop feed: new WAX drops + sold-out posts. Off until a channel
+        # is set in config.json (drop_feed_channel_id).
+        drop_feed.start(self)
 
     @tasks.loop(minutes=5)
     async def _idle_puzzle_check(self):
