@@ -73,8 +73,11 @@ async def main():
         check("site JSON maps 912812 -> mogging.html",
               (drops_json.get(912812) or {}).get("claim_url") == "mogging.html")
 
-        # 4. seed: live groups announced, Mogging not
+        # 4. seed: live groups announced, Mogging not (cutoff is fixed,
+        # so this holds even if the first run is after 2pm)
         state = await seed_state(session, groups)
+        check("seed cutoff is before Mogging starts",
+              drop_feed.SEED_CUTOFF_EPOCH < MOGGING_START)
         check("seed marks Natterers announced",
               912806 in state["announced_templates"])
         check("seed marks Rising Sun announced",
@@ -86,7 +89,8 @@ async def main():
         check("seed marks Mogging seen",
               28 in state["seen_drop_ids"] and 29 in state["seen_drop_ids"])
 
-        # 5. decide at 2:01pm: only Mogging announces
+        # 5. decide at 2:01pm: only Mogging announces (also proves the
+        # late-first-run path: seed ran before 2pm, decide after)
         templates = {}
         for tid, g in groups.items():
             templates[tid] = await fetch_template(session, g["collection"], tid)
@@ -94,6 +98,10 @@ async def main():
         announced = [g["template_id"] for k, g, _ in actions if k == "announce"]
         check("at 2:01pm only Mogging announces",
               announced == [912812], f"announced={announced}")
+        # same, one hour later: still only Mogging, still once
+        actions_late, _ = decide(state, groups, templates, MOGGING_START + 3600)
+        check("at 3:00pm still only Mogging announces",
+              [g["template_id"] for k, g, _ in actions_late if k == "announce"] == [912812])
         sold = [g["template_id"] for k, g, _ in actions if k == "sold_out"]
         check("no sold-out fires at 2:01pm", sold == [], f"sold_out={sold}")
 

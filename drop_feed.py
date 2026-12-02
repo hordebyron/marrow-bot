@@ -51,6 +51,12 @@ POLL_MINUTES = 5
 
 DROP_CONTRACT = "hordedrop421"
 
+# Drops live before the feed was built never get announced. Anything
+# starting after this posts when it goes live, even if the feed's first
+# run happens after its start time (so Mogging still posts if the
+# channel is only picked after 2pm today).
+SEED_CUTOFF_EPOCH = 1796229600  # 2 Dec 2026, 11:40 AM EST (16:40 UTC)
+
 
 def new_session():
     """One shared session. trust_env=True so the bot honours the host's
@@ -266,8 +272,8 @@ def decide(state, groups, templates, now):
 
     actions: list of ("announce", group, template) or ("sold_out", group, template).
     A group announces once its start time is reached. A group that was
-    already live when the feed first ran is seeded as announced, so it
-    never posts. Sold-out posts once per group.
+    already live before the feed was built is seeded as announced, so
+    it never posts. Sold-out posts once per group.
     """
     actions = []
     announced = set(state.get("announced_templates") or [])
@@ -293,11 +299,11 @@ def decide(state, groups, templates, now):
 
 
 async def seed_state(session, groups):
-    """First run: everything already live is treated as already announced,
-    so the feed never posts old drops at startup. A group whose start
-    time has not been reached yet stays unannounced, so it posts when
-    it goes live. A group already sold out is marked sold out."""
-    now = int(time.time())
+    """First run: everything live before the feed was built is treated
+    as already announced, so the feed never posts old drops at startup.
+    A group starting after the cutoff stays unannounced, so it posts
+    when it goes live, even if the first run is after its start time.
+    A group already sold out is marked sold out."""
     templates = {}
     for template_id, group in groups.items():
         templates[template_id] = await fetch_template(
@@ -306,7 +312,7 @@ async def seed_state(session, groups):
     state = new_state()
     for template_id, group in groups.items():
         state["seen_drop_ids"].extend(group["drop_ids"])
-        if (group["start_time"] or 0) <= now:
+        if (group["start_time"] or 0) <= SEED_CUTOFF_EPOCH:
             state["announced_templates"].append(template_id)
         if is_sold_out(templates.get(template_id), group):
             state["sold_out_templates"].append(template_id)
