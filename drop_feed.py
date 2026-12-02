@@ -67,6 +67,9 @@ def new_session():
     """One shared session. trust_env=True so the bot honours the host's
     proxy settings when it runs behind one; harmless when it does not."""
     return aiohttp.ClientSession(trust_env=True)
+
+
+def load_json(path, default):
     try:
         return json.loads(Path(path).read_text())
     except (FileNotFoundError, json.JSONDecodeError):

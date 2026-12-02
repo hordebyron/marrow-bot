@@ -23,6 +23,9 @@ Checks, in order:
   8. A brand-new future drop announces on first sight, with its open time.
   9. Sold-out formatter + fires once, never twice.
   10. Claim URL mapping from the live site JSON.
+  11. Regression (2 Dec): load_json is defined and reads the feed
+      channel — its def line went missing once and start() died live
+      with NameError, so the feed never posted.
 
 State goes to a throwaway file in /tmp, never the real state path.
 """
@@ -38,7 +41,7 @@ import drop_feed
 from drop_feed import (
     decide, fetch_drops_json, fetch_table, fetch_template, format_amount,
     format_opens, group_drops, announcement_text, sold_out_text, seed_state,
-    new_session,
+    new_session, load_json,
 )
 
 MOGGING_START = 1796238000  # 2:00 PM EST, Wed 2 Dec 2026
@@ -191,6 +194,14 @@ async def main():
         actions3, _ = decide(state2, {912812: mog},
                              {912812: fake_template}, MOGGING_START + 7200)
         check("sold-out does not fire twice", actions3 == [])
+
+        # 11. regression (2 Dec): load_json must be defined — its def line
+        # went missing once and start() died live with NameError, so the
+        # feed never posted. Also proves start() can read the channel.
+        check("load_json is defined", callable(load_json))
+        check("load_json reads the feed channel",
+              load_json("config.json", {}).get("drop_feed_channel_id")
+              == 1073120105929646091)
 
     print("ALL OK" if ok else "SOME FAILED")
     return 0 if ok else 1
