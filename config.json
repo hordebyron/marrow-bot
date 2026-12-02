@@ -16,6 +16,6 @@
   "server_id": 872566495291514920,
   "application_id": 1571231235852734495,
   "log_channel_id": 941444897540554792,
-  "drop_feed_channel_id": 0,
+  "drop_feed_channel_id": 1073120105929646091,
   "notes": "Byron Discord ID set 14 Nov 2026. Rewards are sent by Muse directly from horderewards, not by the bot in Discord. dry_run MUST stay true until Byron has tested it and says go live. drop_feed_channel_id 0 means the drop feed is off; set it to the channel ID where new-drop and sold-out posts should go (Byron to pick, or make a #drops channel and give its ID)."
 }
