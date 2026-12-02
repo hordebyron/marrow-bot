@@ -29,11 +29,16 @@ a #drops channel and gives its ID).
 import asyncio
 import json
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import aiohttp
 import discord
 from discord.ext import tasks
+
+# Byron's clock: UTC-5 fixed, no daylight savings. All times shown to
+# members are labelled EST.
+EST = timezone(timedelta(hours=-5))
 
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
@@ -52,9 +57,9 @@ POLL_MINUTES = 5
 DROP_CONTRACT = "hordedrop421"
 
 # Drops live before the feed was built never get announced. Anything
-# starting after this posts when it goes live, even if the feed's first
-# run happens after its start time (so Mogging still posts if the
-# channel is only picked after 2pm today).
+# starting after this posts as soon as the feed first sees it, even if
+# that is hours before it opens, so members can set their own timers
+# (so Mogging still posts if the channel is only picked after 2pm today).
 SEED_CUTOFF_EPOCH = 1796229600  # 2 Dec 2026, 11:40 AM EST (16:40 UTC)
 
 
@@ -221,14 +226,42 @@ def claim_url_for(template_id, drops_json):
     return SITE + "/market.html"
 
 
-def announcement_text(group, template, drops_json):
+def format_opens(start_time, now):
+    """When a drop opens, in Byron's words, so members can set timers.
+
+    'Opens today at 2:00 PM EST', 'Opens tomorrow at 11:00 AM EST',
+    'Opens Thursday at 2:00 PM EST', or 'Live now' once it has started.
+    Times are EST (UTC-5 fixed, no daylight savings)."""
+    try:
+        start = int(start_time)
+    except (TypeError, ValueError):
+        return "Live now"
+    if not start or start <= now:
+        return "Live now"
+    start_dt = datetime.fromtimestamp(start, tz=EST)
+    now_dt = datetime.fromtimestamp(now, tz=EST)
+    if start_dt.date() == now_dt.date():
+        day = "today"
+    elif start_dt.date() == (now_dt + timedelta(days=1)).date():
+        day = "tomorrow"
+    else:
+        day = start_dt.strftime("%A")
+    hour = start_dt.hour % 12 or 12
+    ampm = "AM" if start_dt.hour < 12 else "PM"
+    return f"Opens {day} at {hour}:{start_dt.minute:02d} {ampm} EST"
+
+
+def announcement_text(group, template, drops_json, now=None):
     """Plain-text version of the announcement (also the embed text)."""
+    if now is None:
+        now = int(time.time())
     traits = template_traits(template)
     title = traits["title"] or f"Template {group['template_id']}"
     max_supply = int((template or {}).get("max_supply") or group["max_supply"] or 0)
     url = claim_url_for(group["template_id"], drops_json)
     badge = str((drops_json.get(group["template_id"]) or {}).get("badge") or "")
-    lines = [f"New drop: {title}"]
+    lines = [f"New drop: {title}",
+             format_opens(group.get("start_time") or 0, now) + "."]
     if traits["info"]:
         lines.append(traits["info"])
     bits = []
@@ -271,9 +304,11 @@ def decide(state, groups, templates, now):
     """Pure decision step. Returns (actions, new_state).
 
     actions: list of ("announce", group, template) or ("sold_out", group, template).
-    A group announces once its start time is reached. A group that was
-    already live before the feed was built is seeded as announced, so
-    it never posts. Sold-out posts once per group.
+    A group announces the first time the feed sees it, whether it has
+    started or not; the announcement says when it opens, so members can
+    set their own timers. A group that was already live before the feed
+    was built is seeded as announced, so it never posts. Sold-out posts
+    once per group.
     """
     actions = []
     announced = set(state.get("announced_templates") or [])
@@ -283,9 +318,8 @@ def decide(state, groups, templates, now):
         seen.update(group["drop_ids"])
         template = templates.get(template_id)
         if template_id not in announced:
-            if (group["start_time"] or 0) <= now:
-                actions.append(("announce", group, template))
-                announced.add(template_id)
+            actions.append(("announce", group, template))
+            announced.add(template_id)
         if template_id in announced and template_id not in sold_out:
             if is_sold_out(template, group):
                 actions.append(("sold_out", group, template))
@@ -299,10 +333,10 @@ def decide(state, groups, templates, now):
 
 
 async def seed_state(session, groups):
-    """First run: everything live before the feed was built is treated
-    as already announced, so the feed never posts old drops at startup.
-    A group starting after the cutoff stays unannounced, so it posts
-    when it goes live, even if the first run is after its start time.
+    """First run: everything already live before the feed was built is
+    treated as already announced, so the feed never posts old drops at
+    startup. A group starting after the cutoff stays unannounced, so it
+    posts on first sight, as an upcoming drop if it has not opened yet.
     A group already sold out is marked sold out."""
     templates = {}
     for template_id, group in groups.items():
@@ -330,20 +364,21 @@ class DropFeed:
         self.channel_id = channel_id
 
     async def run_once(self):
-        """One poll. Returns a list of action descriptions for the log."""
+        """One poll. Returns a list of action descriptions for the log.
+
+        The first run seeds state and then carries on into the normal
+        decide step in the same run, so a pending drop (Mogging) posts
+        on the very first live run, as an upcoming drop, instead of
+        waiting for the next poll."""
         state = load_state()
         async with new_session() as session:
             drops = await fetch_table(session, "drops")
             prices = await fetch_table(session, "dropprices")
             groups = group_drops(drops, prices)
+            seeded = False
             if state is None:
                 state = await seed_state(session, groups)
-                save_state(state)
-                waiting = [g for g in groups.values()
-                           if g["template_id"] not in state["announced_templates"]]
-                return [f"drop feed seeded: {len(groups)} pieces seen, "
-                        f"{len(state['announced_templates'])} already live (never posted), "
-                        f"{len(waiting)} waiting to go live"]
+                seeded = True
             templates = {}
             for template_id, group in groups.items():
                 templates[template_id] = await fetch_template(
@@ -353,6 +388,12 @@ class DropFeed:
             actions, new_state = decide(state, groups, templates, int(time.time()))
             save_state(new_state)
             done = []
+            if seeded:
+                waiting = [g for g in groups.values()
+                           if g["template_id"] not in state["announced_templates"]]
+                done.append(f"drop feed seeded: {len(groups)} pieces seen, "
+                            f"{len(state['announced_templates'])} already live (never posted), "
+                            f"{len(waiting)} pending")
             for kind, group, template in actions:
                 if kind == "announce":
                     await self.post_announcement(group, template, drops_json)
@@ -371,7 +412,7 @@ class DropFeed:
         url = claim_url_for(group["template_id"], drops_json)
         embed = discord.Embed(
             title=f"New drop: {title}",
-            description=announcement_text(group, template, drops_json),
+            description=announcement_text(group, template, drops_json, int(time.time())),
             url=url,
         )
         if traits["img"]:
