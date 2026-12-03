@@ -36,4 +36,10 @@ Hey Marrow help                        Byron only
 
 ## Safety
 
-No secrets in this repo. No Discord token, no WAX private key, no seed. Token is the DISCORD_BOT_TOKEN environment variable on the host. Reward limits: max 100 DHC, 5 WAX, 1 NFT per reward, 500 DHC per day.
+No secrets in this repo. No Discord token, no WAX private key, no seed. Token is the DISCORD_BOT_TOKEN environment variable on the host. Reward limits: max 100 DHC, 5 WAX, 1 NFT per reward, 500 DHC per day, at least 30 seconds between rewards. `dry_run` stays true until Byron says go live — while it is true, reward requests are logged as dry runs and Muse must not send them.
+
+Drop feed: only the Horde collections (`myhordeonwax`, `byronartset1`) are ever announced — any other collection's drop on the contract is skipped. State is saved only after a post succeeds, so a failed post retries next poll instead of vanishing. Claim links are allowlisted to artistbyron.ca.
+
+Self-registration: a WAX name already claimed by another Discord ID is refused, names that do not exist on chain are refused, and every self-registration is flagged UNVERIFIED for Muse to check before whitelisting. Re-registering the same name is ignored.
+
+`.gitignore` covers `config.json`, `discord-wallets.json`, `rewards-log.md` and all host state — those files are never pushed. `config.json` is already in the repo's history (it holds only IDs and limits, no secret); the gitignore stops future secret-bearing edits from going public.

@@ -130,13 +130,13 @@ async def main():
             templates[tid] = await fetch_template(session, g["collection"], tid)
         actions, _ = decide(state, groups, templates, ONE_PM)
         announced = [g["template_id"] for k, g, _ in actions if k == "announce"]
-        check("at 1:00pm (before launch) only Mogging announces",
-              announced == [912812], f"announced={announced}")
+        check("at 1:00pm (before launch) only Mogging + Conqueror announce",
+              sorted(announced) == [912812, 912821], f"announced={announced}")
         check("pre-cutoff drops never announce at 1:00pm",
               not any(t in announced for t in (912806, 912779, 912505)))
         actions_live, _ = decide(state, groups, templates, MOGGING_START + 60)
-        check("at 2:01pm still only Mogging announces",
-              [g["template_id"] for k, g, _ in actions_live if k == "announce"] == [912812])
+        check("at 2:01pm still only Mogging + Conqueror announce",
+              sorted(g["template_id"] for k, g, _ in actions_live if k == "announce") == [912812, 912821])
         sold = [g["template_id"] for k, g, _ in actions if k == "sold_out"]
         check("no sold-out fires at 1:00pm", sold == [], f"sold_out={sold}")
 
@@ -154,8 +154,11 @@ async def main():
               "300 WAX" in text_early and "1,900 DHC" in text_early)
         check("upcoming announcement links the drop page",
               "https://artistbyron.ca/mogging.html" in text_early)
-        check("upcoming announcement says free for members",
-              "Free for registered members" in text_early)
+        conq = groups.get(912821)
+        conq_template = templates.get(912821)
+        text_conq = announcement_text(conq, conq_template, drops_json, ONE_PM)
+        check("Conqueror announcement says free for members",
+              "Free for registered members" in text_conq)
         text_live = announcement_text(mog, template, drops_json, MOGGING_START + 60)
         check("live announcement says Live now", "Live now." in text_live)
         check("live announcement does not say Opens",

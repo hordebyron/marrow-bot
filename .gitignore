@@ -1,0 +1,19 @@
+# Marrow — never push secrets or host-only state to the public repo.
+# config.json holds IDs and limits today, but one mistaken edit that
+# pastes a token, webhook, or key into it would publish that secret.
+# discord-wallets.json and rewards-log.md hold member data and live
+# in /data on FadeHost; the copies here are starters only.
+config.json
+discord-wallets.json
+rewards-log.md
+drop-feed-state.json
+puzzle-used.json
+last-activity.json
+rewards-daily.json
+discord-wallets-pending.json
+__pycache__/
+*.pyc
+.env
+*.keys
+*.pem
+*.key

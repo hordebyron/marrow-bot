@@ -28,6 +28,7 @@ a #drops channel and gives its ID).
 
 import asyncio
 import json
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -56,6 +57,26 @@ POLL_MINUTES = 5
 
 DROP_CONTRACT = "hordedrop421"
 
+# Collections the feed is allowed to announce. Confirmed 3 Dec 2026
+# against the live drops table: only these two collections have drops
+# on hordedrop421 (myhordeonwax + byronartset1, 24 rows). Any other
+# collection author can create a drop on the contract, but Marrow
+# must never announce it as a Horde drop. FAIL CLOSED: if this list
+# is ever empty, nothing announces.
+ALLOWED_COLLECTIONS = frozenset({"myhordeonwax", "byronartset1"})
+
+# Discord embed limits: title 256 chars, description 4096 chars.
+EMBED_TITLE_MAX = 256
+EMBED_DESC_MAX = 4096
+
+# IPFS CID shapes: CIDv0 (Qm + 44 base58) or CIDv1 (baf + base32).
+CID_RE = re.compile(r"^(Qm[1-9A-HJ-NP-Za-km-z]{44}|baf[a-z0-9]{50,})$")
+URL_RE = re.compile(r"https?://\S+")
+# Only Byron's own site may be linked as a claim URL. Anything else
+# falls back to the market page, so a compromised site JSON or a
+# hostile template can never turn Marrow into a phishing link.
+ALLOWED_CLAIM_HOST = "artistbyron.ca"
+
 # Drops live before the feed was built never get announced. Anything
 # starting after this posts as soon as the feed first sees it, even if
 # that is hours before it opens, so members can set their own timers
@@ -82,7 +103,24 @@ def save_state(state):
 
 
 def load_state():
-    return load_json(STATE_PATH, None)
+    """Load the feed state, validating its shape. A corrupt state file
+    fails loudly (the poll aborts, nothing posts) instead of silently
+    re-posting or stalling — the file is hand-editable on the host and
+    a bad edit once stamped wrong Mint numbers on chain."""
+    state = load_json(STATE_PATH, None)
+    if state is None:
+        return None
+    if not isinstance(state, dict):
+        raise ValueError(f"drop feed state is not an object: {STATE_PATH}")
+    for key in ("seen_drop_ids", "announced_templates", "sold_out_templates"):
+        value = state.get(key)
+        if not isinstance(value, list) or not all(
+            isinstance(v, int) for v in value
+        ):
+            raise ValueError(
+                f"drop feed state {key!r} is not a list of ints: {STATE_PATH}"
+            )
+    return state
 
 
 def new_state():
@@ -92,17 +130,32 @@ def new_state():
 # --- reading the chain ------------------------------------------------
 
 async def fetch_table(session, table, code=DROP_CONTRACT, scope=DROP_CONTRACT):
-    body = {
-        "json": True,
-        "code": code,
-        "scope": scope,
-        "table": table,
-        "limit": 100,
-    }
-    async with session.post(WAX_RPC, json=body, timeout=aiohttp.ClientTimeout(total=20)) as resp:
-        resp.raise_for_status()
-        data = await resp.json()
-    return data.get("rows", [])
+    """Read a whole table, paginating with lower_bound/next_key. A
+    single limit:100 read only ever returns the OLDEST 100 rows, so
+    once the drops table passes 100 rows every new drop would be
+    invisible forever. Returns all rows."""
+    rows = []
+    lower_bound = None
+    while True:
+        body = {
+            "json": True,
+            "code": code,
+            "scope": scope,
+            "table": table,
+            "limit": 100,
+        }
+        if lower_bound is not None:
+            body["lower_bound"] = lower_bound
+        async with session.post(WAX_RPC, json=body, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+            resp.raise_for_status()
+            data = await resp.json()
+        rows.extend(data.get("rows", []))
+        if not data.get("more"):
+            break
+        lower_bound = data.get("next_key")
+        if lower_bound is None:
+            break
+    return rows
 
 
 async def fetch_template(session, collection, template_id):
@@ -143,7 +196,10 @@ async def fetch_drops_json(session):
 # --- grouping + formatting (pure, no Discord) -------------------------
 
 def group_drops(drops, prices):
-    """Group drop rows by template_id. One group = one piece."""
+    """Group drop rows by template_id. One group = one piece.
+    Rows whose collection is not on ALLOWED_COLLECTIONS are skipped
+    here, so a stranger's drop on the contract never reaches the
+    feed at all. Fail closed: an empty allowlist groups nothing."""
     by_id = {}
     for row in drops:
         try:
@@ -157,7 +213,11 @@ def group_drops(drops, prices):
         except (KeyError, TypeError, ValueError):
             continue
     groups = {}
+    if not ALLOWED_COLLECTIONS:
+        return groups
     for row in by_id.values():
+        if row.get("collection_name", "") not in ALLOWED_COLLECTIONS:
+            continue
         try:
             template_id = int(row["template_id"])
         except (KeyError, TypeError, ValueError):
@@ -204,29 +264,62 @@ def price_line(group):
     return " or ".join(seen)
 
 
+def clean_text(text, max_len):
+    """Template text is untrusted (any collection author can write it):
+    strip URLs out of it so it can never carry a phishing link, drop
+    control characters, and truncate to the caller's limit."""
+    text = URL_RE.sub("", str(text or ""))
+    text = "".join(ch for ch in text if ch == "\n" or ord(ch) >= 32)
+    text = re.sub(r"[ \t]+", " ", text).strip()
+    if len(text) > max_len:
+        text = text[:max_len].rstrip() + "…"
+    return text
+
+
+def valid_cid(img):
+    """True when img looks like an IPFS CID, so only a real content
+    hash ever becomes the embed image. Anything else is ignored."""
+    return bool(img) and bool(CID_RE.match(str(img).strip()))
+
+
 def template_traits(template):
-    """Name, info, medium, art CID from the AtomicAssets template data."""
+    """Name, info, medium, art CID from the AtomicAssets template data.
+    All text is cleaned (URLs stripped, truncated) because template
+    content is untrusted."""
     if not template:
         return {"title": "", "info": "", "medium": "", "img": ""}
     data = {}
     data.update(template.get("immutable_data") or {})
     data.update(template.get("mutable_data") or {})
+    img = str(data.get("img") or "").strip()
     return {
-        "title": str(data.get("Title") or data.get("name") or ""),
-        "info": str(data.get("Info") or ""),
-        "medium": str(data.get("Medium") or ""),
-        "img": str(data.get("img") or ""),
+        "title": clean_text(data.get("Title") or data.get("name") or "", 200),
+        "info": clean_text(data.get("Info") or "", 4000),
+        "medium": clean_text(data.get("Medium") or "", 200),
+        "img": img if valid_cid(img) else "",
     }
 
 
 def claim_url_for(template_id, drops_json):
+    """Claim URL, allowlisted to artistbyron.ca only. A relative path
+    is joined onto the site; anything else (another host, a weird
+    scheme, a javascript: URL) falls back to the market page."""
+    from urllib.parse import urlparse
+
     row = drops_json.get(template_id) or {}
     url = (row.get("claim_url") or "").strip()
-    if url.startswith("http"):
-        return url
-    if url:
-        return SITE + "/" + url.lstrip("/")
-    return SITE + "/market.html"
+    if not url:
+        return SITE + "/market.html"
+    if "://" in url or url.startswith("//"):
+        parsed = urlparse(url)
+        if parsed.scheme == "https" and parsed.netloc == ALLOWED_CLAIM_HOST:
+            return url
+        return SITE + "/market.html"
+    # A scheme without "//" (javascript:, data:, mailto:) is not a
+    # relative path either — only a plain path joins the site.
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", url):
+        return SITE + "/market.html"
+    return SITE + "/" + url.lstrip("/")
 
 
 def format_opens(start_time, now):
@@ -283,7 +376,10 @@ def announcement_text(group, template, drops_json, now=None):
     elif prices:
         lines.append(prices + ".")
     lines.append(f"Claim it here: {url}")
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    if len(text) > EMBED_DESC_MAX:
+        text = text[: EMBED_DESC_MAX - 1].rstrip() + "…"
+    return text
 
 
 def sold_out_text(group, template):
@@ -317,8 +413,17 @@ def decide(state, groups, templates, now):
     announced = set(state.get("announced_templates") or [])
     sold_out = set(state.get("sold_out_templates") or [])
     seen = set(state.get("seen_drop_ids") or [])
+    if not ALLOWED_COLLECTIONS:
+        # Fail closed: an empty allowlist announces nothing.
+        return actions, {
+            "seen_drop_ids": sorted(seen),
+            "announced_templates": sorted(announced),
+            "sold_out_templates": sorted(sold_out),
+        }
     for template_id, group in groups.items():
         seen.update(group["drop_ids"])
+        if group.get("collection", "") not in ALLOWED_COLLECTIONS:
+            continue
         template = templates.get(template_id)
         if template_id not in announced:
             actions.append(("announce", group, template))
@@ -378,6 +483,8 @@ class DropFeed:
             drops = await fetch_table(session, "drops")
             prices = await fetch_table(session, "dropprices")
             groups = group_drops(drops, prices)
+            print(f"drop feed poll: {len(drops)} drop rows, "
+                  f"{len(prices)} price rows, {len(groups)} pieces")
             seeded = False
             if state is None:
                 state = await seed_state(session, groups)
@@ -388,8 +495,24 @@ class DropFeed:
                     session, group["collection"], template_id
                 )
             drops_json = await fetch_drops_json(session)
-            actions, new_state = decide(state, groups, templates, int(time.time()))
-            save_state(new_state)
+            actions, _ = decide(state, groups, templates, int(time.time()))
+            # Post FIRST, save state only after each successful post.
+            # The old code saved state before posting, so one bad post
+            # (an over-long title, a bad image URL) marked every drop
+            # in the poll announced-but-never-posted, and never retried.
+            # Each post is wrapped: one failure cannot kill the poll.
+            working = {
+                "seen_drop_ids": sorted(
+                    set(state.get("seen_drop_ids") or [])
+                    | {d for g in groups.values() for d in g["drop_ids"]}
+                ),
+                "announced_templates": sorted(
+                    set(state.get("announced_templates") or [])
+                ),
+                "sold_out_templates": sorted(
+                    set(state.get("sold_out_templates") or [])
+                ),
+            }
             done = []
             if seeded:
                 waiting = [g for g in groups.values()
@@ -398,12 +521,27 @@ class DropFeed:
                             f"{len(state['announced_templates'])} already live (never posted), "
                             f"{len(waiting)} pending")
             for kind, group, template in actions:
+                try:
+                    if kind == "announce":
+                        await self.post_announcement(group, template, drops_json)
+                    else:
+                        await self.post_sold_out(group, template)
+                except Exception as e:
+                    print(f"drop feed post failed for template "
+                          f"{group['template_id']}: {e} (will retry next poll)")
+                    continue
                 if kind == "announce":
-                    await self.post_announcement(group, template, drops_json)
+                    working["announced_templates"] = sorted(
+                        set(working["announced_templates"]) | {group["template_id"]}
+                    )
                     done.append(f"announced template {group['template_id']}")
                 else:
-                    await self.post_sold_out(group, template)
+                    working["sold_out_templates"] = sorted(
+                        set(working["sold_out_templates"]) | {group["template_id"]}
+                    )
                     done.append(f"sold out template {group['template_id']}")
+                save_state(working)
+            save_state(working)
             return done
 
     async def post_announcement(self, group, template, drops_json):
@@ -413,8 +551,11 @@ class DropFeed:
         traits = template_traits(template)
         title = traits["title"] or f"Template {group['template_id']}"
         url = claim_url_for(group["template_id"], drops_json)
+        embed_title = f"New drop: {title}"
+        if len(embed_title) > EMBED_TITLE_MAX:
+            embed_title = embed_title[: EMBED_TITLE_MAX - 1].rstrip() + "…"
         embed = discord.Embed(
-            title=f"New drop: {title}",
+            title=embed_title,
             description=announcement_text(group, template, drops_json, int(time.time())),
             url=url,
         )

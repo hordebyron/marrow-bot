@@ -41,13 +41,17 @@ import os
 import random
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import aiohttp
 import discord
 from discord.ext import tasks
 
 import drop_feed
+
+# Byron's clock: UTC-5 fixed, no daylight savings.
+EST = timezone(timedelta(hours=-5))
 
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
@@ -72,6 +76,8 @@ MAX_DHC = float(CONFIG.get("max_dhc_per_reward", 100))
 MAX_WAX = float(CONFIG.get("max_wax_per_reward", 5))
 MAX_NFT = int(CONFIG.get("max_nft_per_reward", 1))
 DAILY_DHC_CAP = float(CONFIG.get("daily_dhc_cap", 500))
+DRY_RUN = bool(CONFIG.get("dry_run", True))
+MIN_SECONDS_BETWEEN_REWARDS = float(CONFIG.get("min_seconds_between_rewards", 30))
 
 # Marrow first, Muse kept for backwards compatibility.
 PREFIX = r"(?:hey\s+marrow|marrow|hey\s+muse|muse)"
@@ -165,7 +171,91 @@ def next_puzzle():
     return puzzle
 
 _active_puzzles = {}
-_pending_another = {}   # channel id -> time a win was announced
+_pending_another = {}   # channel id -> {"since": time, "winner": discord id}
+
+# --- cooldowns ----------------------------------------------------------
+# Every handler is rate-limited, not just the chat path (the old code
+# only throttled chat replies, so self-register spam rewrote the
+# wallets file and flooded #bot-logs on every message). Cooldowns are
+# per-user, plus per-channel for chat. A cooled-down message is
+# dropped silently — replying to spam just adds more spam.
+_cooldowns = {}  # (kind, scope_id) -> last time (monotonic seconds)
+
+COOLDOWN_USER = 10       # seconds between any two command replies per user
+COOLDOWN_SELF_REGISTER = 300  # self-register is stricter: 5 minutes
+COOLDOWN_PUZZLE_ANSWER = 3   # puzzle answers are frequent by design
+
+
+def _cooldown_ok(kind, scope_id, seconds):
+    now = time.monotonic()
+    key = (kind, scope_id)
+    last = _cooldowns.get(key, 0.0)
+    if now - last < seconds:
+        return False
+    _cooldowns[key] = now
+    return True
+
+
+# --- reward limits (config.json declares these; the code enforces them)
+REWARD_STATE_PATH = DATA_DIR / "rewards-state.json"
+
+
+def _load_reward_state():
+    """{"date": "YYYY-MM-DD" (Byron's EST day), "dhc_today": float,
+    "last_reward_at": epoch seconds}. A new day resets the daily cap."""
+    raw = load_json(REWARD_STATE_PATH, {})
+    today = datetime.now(EST).strftime("%Y-%m-%d")
+    if raw.get("date") != today:
+        return {"date": today, "dhc_today": 0.0,
+                "last_reward_at": float(raw.get("last_reward_at") or 0)}
+    return {"date": today,
+            "dhc_today": float(raw.get("dhc_today") or 0),
+            "last_reward_at": float(raw.get("last_reward_at") or 0)}
+
+
+def _save_reward_state(state):
+    REWARD_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    REWARD_STATE_PATH.write_text(json.dumps(state, indent=2) + "\n")
+
+
+# --- self-registration verification ------------------------------------
+# A WAX name on its own proves nothing: anyone could register anyone
+# else's name and pollute the whitelist Muse builds from this file.
+# Marrow has no WAX key, so it cannot demand a signed proof itself.
+# What it does: refuse a WAX name already claimed by another Discord
+# ID, refuse a name that does not exist on chain, and flag every
+# self-registration UNVERIFIED for Muse to check before whitelisting.
+# Ownership proof (a memo'd micro-payment or a claim check) is a
+# manual Muse step until that check exists — see the pending file.
+PENDING_PATH = DATA_DIR / "discord-wallets-pending.json"
+WAX_RPC_ACCOUNT = "https://wax.greymass.com/v1/chain/get_account"
+
+
+async def wax_account_exists(name):
+    """True if the WAX account exists, False if it definitely does
+    not, None if the chain could not be reached (unknown)."""
+    try:
+        async with aiohttp.ClientSession(trust_env=False) as session:
+            async with session.post(
+                WAX_RPC_ACCOUNT, json={"account_name": name},
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                return resp.status == 200
+    except Exception:
+        return None
+
+
+def pending_registrations():
+    data = load_json(PENDING_PATH, {})
+    data.pop("_comment", None)
+    return data
+
+
+def save_pending(data):
+    data["_comment"] = ("Self-registrations awaiting Muse verification. "
+                        "Do NOT whitelist until ownership is checked.")
+    PENDING_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PENDING_PATH.write_text(json.dumps(data, indent=2) + "\n")
 
 # Last message time per channel, as wall-clock seconds (time.time),
 # saved to disk. The old version kept this only in memory on the
@@ -287,8 +377,8 @@ class Marrow(discord.Client):
             return
         if PUZZLE_CHANNEL_ID in _active_puzzles:
             return
-        pending_since = _pending_another.get(PUZZLE_CHANNEL_ID)
-        if pending_since and now - pending_since < IDLE_SECONDS:
+        pending = _pending_another.get(PUZZLE_CHANNEL_ID)
+        if pending and now - pending["since"] < IDLE_SECONDS:
             return
         _pending_another.pop(PUZZLE_CHANNEL_ID, None)
         try:
@@ -324,7 +414,10 @@ class Marrow(discord.Client):
     async def on_message(self, message: discord.Message):
         if message.author.bot:
             return
-        if ALLOWED_CHANNEL_IDS and message.channel.id not in ALLOWED_CHANNEL_IDS:
+        # Fail CLOSED: an empty allowed-channel list answers nowhere,
+        # including DMs. (The old code treated an empty list as "allow
+        # everywhere".)
+        if not ALLOWED_CHANNEL_IDS or message.channel.id not in ALLOWED_CHANNEL_IDS:
             return
         # Any message counts as activity, for the 2 hour quiet check.
         _last_activity[message.channel.id] = time.time()
@@ -336,11 +429,13 @@ class Marrow(discord.Client):
             text = re.sub(rf"<@!?{self.user.id}>", "Marrow", text)
 
         if HELP_RE.search(text):
+            if not _cooldown_ok("user", message.author.id, COOLDOWN_USER):
+                return
             if message.author.id != BYRON_DISCORD_ID:
                 return
             await message.reply(
                 "Marrow, Horde helper.\n"
-                "`Hey Marrow my WAX is yourname.wam` - get on the list, anyone can do this\n"
+                "`Hey Marrow my WAX is yourname.wam` - get on the list, anyone can do this (Muse verifies the name is yours first)\n"
                 "`Hey Marrow give @user 10 DHC` - Byron only, I pass it to Muse, I send nothing myself\n"
                 "`Hey Marrow give @user a reward NFT` - Byron only, same, passed to Muse\n"
                 "`Hey Marrow register @user waxaccount` - Byron only\n"
@@ -352,6 +447,8 @@ class Marrow(discord.Client):
 
         m = PUZZLE_START_RE.search(text)
         if m:
+            if not _cooldown_ok("user", message.author.id, COOLDOWN_USER):
+                return
             if message.author.id != BYRON_DISCORD_ID:
                 await message.reply("Only Byron can start a puzzle.")
                 return
@@ -370,6 +467,8 @@ class Marrow(discord.Client):
 
         m = PUZZLE_STOP_RE.search(text)
         if m:
+            if not _cooldown_ok("user", message.author.id, COOLDOWN_USER):
+                return
             if message.author.id != BYRON_DISCORD_ID:
                 await message.reply("Only Byron can stop a puzzle.")
                 return
@@ -383,6 +482,8 @@ class Marrow(discord.Client):
 
         m = PUZZLE_SHOW_RE.search(text)
         if m:
+            if not _cooldown_ok("user", message.author.id, COOLDOWN_USER):
+                return
             puzzle = _active_puzzles.get(message.channel.id)
             if puzzle:
                 await message.reply(puzzle["q"] + "\nFirst correct answer wins.")
@@ -391,28 +492,38 @@ class Marrow(discord.Client):
             return
 
         # "Do you want another question?" reply, after a win.
-        if message.channel.id in _pending_another:
+        # Only the WINNER can start the next puzzle (or Byron with a
+        # fresh start command). Anyone else answering "yes" is ignored
+        # — the old code let any user start the next puzzle.
+        pending = _pending_another.get(message.channel.id)
+        if pending:
             ans = normalize_answer(text)
-            if ans in {"yes", "yeah", "yep", "sure", "ok", "okay", "please", "yes please"}:
-                _pending_another.pop(message.channel.id, None)
-                puzzle = next_puzzle()
-                _active_puzzles[message.channel.id] = puzzle
-                await message.reply(
-                    f"Puzzle time!\n{puzzle['q']}\nFirst correct answer wins. Just type your answer in this channel."
-                )
-                log_line(f"PUZZLE ANOTHER in #{message.channel.name}: {puzzle['q']}")
-                return
-            if ans in {"no", "nah", "nope", "not right now"}:
-                _pending_another.pop(message.channel.id, None)
-                await message.reply("No problem, I will ask again later.")
-                return
+            if message.author.id == pending["winner"]:
+                if ans in {"yes", "yeah", "yep", "sure", "ok", "okay", "please", "yes please"}:
+                    _pending_another.pop(message.channel.id, None)
+                    puzzle = next_puzzle()
+                    _active_puzzles[message.channel.id] = puzzle
+                    await message.reply(
+                        f"Puzzle time!\n{puzzle['q']}\nFirst correct answer wins. Just type your answer in this channel."
+                    )
+                    log_line(f"PUZZLE ANOTHER in #{message.channel.name}: {puzzle['q']}")
+                    return
+                if ans in {"no", "nah", "nope", "not right now"}:
+                    _pending_another.pop(message.channel.id, None)
+                    await message.reply("No problem, I will ask again later.")
+                    return
 
         # Puzzle answers: anyone can answer, no need to say Marrow's name.
         # The answer just has to appear as whole words in the message.
         puzzle = _active_puzzles.get(message.channel.id)
         if puzzle and matches_answer(text, puzzle["answers"]):
+            if not _cooldown_ok("puzzle-answer", message.author.id,
+                                COOLDOWN_PUZZLE_ANSWER):
+                return
             _active_puzzles.pop(message.channel.id, None)
-            _pending_another[message.channel.id] = time.time()
+            _pending_another[message.channel.id] = {
+                "since": time.time(), "winner": message.author.id,
+            }
             winner = message.author.mention
             await message.reply(
                 f"Yeah, you're right, {winner}! Do you want another question?"
@@ -423,11 +534,22 @@ class Marrow(discord.Client):
 
         m = BYRON_REGISTER_RE.search(text)
         if m:
+            if not _cooldown_ok("user", message.author.id, COOLDOWN_USER):
+                return
             if message.author.id != BYRON_DISCORD_ID:
                 await message.reply("Only Byron can register wallets for other people.")
                 return
             did, wax = m.group(1), m.group(2)
             data = wallets()
+            clash = [d for d, w in data.items() if w == wax and d != did]
+            if clash:
+                await message.reply(f"`{wax}` is already registered by someone else. Not changed.")
+                log_line(f"REGISTER REFUSED <@{did}> -> {wax} (already claimed)")
+                return
+            exists = await wax_account_exists(wax)
+            if exists is False:
+                await message.reply(f"`{wax}` is not a WAX account I can find. Check the spelling?")
+                return
             data[did] = wax
             save_wallets(data)
             await message.reply(f"Registered <@{did}> as WAX account `{wax}`. I will pass that to Muse for the whitelist.")
@@ -440,20 +562,50 @@ class Marrow(discord.Client):
             wax = m.group(1)
             did = str(message.author.id)
             data = wallets()
+            # Re-registering the same WAX name is ignored: no rewrite,
+            # no log spam, no reply.
+            if data.get(did) == wax:
+                return
+            if not _cooldown_ok("self-register", message.author.id,
+                                COOLDOWN_SELF_REGISTER):
+                return
+            clash = [d for d, w in data.items() if w == wax and d != did]
+            if clash:
+                await message.reply(f"`{wax}` is already registered by someone else. If that is your account, ask Byron.")
+                log_line(f"WHITELIST REFUSED {message.author} ({did}) -> {wax} (already claimed)")
+                return
+            exists = await wax_account_exists(wax)
+            if exists is False:
+                await message.reply(f"`{wax}` is not a WAX account I can find. Check the spelling?")
+                return
             data[did] = wax
             save_wallets(data)
-            await message.reply("got it thanks, will update the records in 1 or 2 hours")
-            log_line(f"WHITELIST {message.author} ({did}) -> {wax}")
-            await self.report(f"{message.author} registered WAX `{wax}` for the WANT ON THE LIST drop.")
+            # UNVERIFIED: Muse must check ownership before whitelisting.
+            # Marrow has no WAX key, so it cannot demand a signed proof
+            # itself — the mapping waits here until Muse verifies it.
+            pending = pending_registrations()
+            pending[did] = {"wax": wax, "at": datetime.now(EST).strftime("%Y-%m-%d %H:%M EST")}
+            save_pending(pending)
+            await message.reply(f"got it thanks — noted `{wax}`, Muse will verify it belongs to you before adding you to the whitelist")
+            log_line(f"WHITELIST {message.author} ({did}) -> {wax} (UNVERIFIED, Muse to check)")
+            await self.report(f"{message.author} registered WAX `{wax}` for the WANT ON THE LIST drop. UNVERIFIED — Muse to check ownership before whitelisting.")
             return
 
         m = REWARD_RE.search(text) or REWARD_SOME_RE.search(text)
         if m:
+            if not _cooldown_ok("user", message.author.id, COOLDOWN_USER):
+                return
             if message.author.id != BYRON_DISCORD_ID:
                 await message.reply("Nice try, only Byron can tell me to send rewards.")
                 return
             target_id = m.group(1)
             target_name = m.group(2)
+            # Literal @everyone / @here must never be reachable as a
+            # reward target: "give everyone 10 DHC" used to make Marrow
+            # reply with a real @everyone ping.
+            if target_name and target_name.lower() in {"everyone", "here"}:
+                await message.reply("I cannot send a reward to everyone at once. Name one person.")
+                return
             target = f"<@{target_id}>" if target_id else f"@{target_name}"
             amount = None
             token = None
@@ -482,9 +634,38 @@ class Marrow(discord.Client):
                 if token == "WAX" and float(amount) > MAX_WAX:
                     await message.reply(f"That is over the per-reward limit ({MAX_WAX:g} WAX).")
                     return
-            await message.reply(f"Passed to Muse: send {label} to {target}. I send nothing myself, Muse sends it from horderewards and will report back.")
-            log_line(f"REWARD REQUEST by Byron: send {label} to {target} - Muse to send from horderewards")
-            await self.report(f"REWARD REQUEST by Byron: send {label} to {target}. Muse to send from horderewards.")
+            if is_nft and 1 > MAX_NFT:
+                await message.reply("NFT rewards are off right now (max_nft_per_reward is 0).")
+                return
+            # Limits config.json declares but the code used to ignore:
+            # min_seconds_between_rewards, DAILY_DHC_CAP, dry_run.
+            # Dry-run requests are logged and replied to as dry runs and
+            # never counted — Muse must not send them.
+            if not DRY_RUN:
+                reward_state = _load_reward_state()
+                gap = time.time() - reward_state["last_reward_at"]
+                if gap < MIN_SECONDS_BETWEEN_REWARDS:
+                    await message.reply(
+                        f"Too soon after the last reward — wait "
+                        f"{int(MIN_SECONDS_BETWEEN_REWARDS - gap)}s more."
+                    )
+                    return
+                if token == "DHC":
+                    if reward_state["dhc_today"] + float(amount) > DAILY_DHC_CAP:
+                        await message.reply(
+                            f"That would pass today's DHC cap "
+                            f"({DAILY_DHC_CAP:g} DHC, "
+                            f"{reward_state['dhc_today']:g} already passed on). "
+                            f"Byron, raise the cap first if you mean it."
+                        )
+                        return
+                    reward_state["dhc_today"] += float(amount)
+                reward_state["last_reward_at"] = time.time()
+                _save_reward_state(reward_state)
+            dry_tag = "DRY RUN — not sent. " if DRY_RUN else ""
+            await message.reply(f"{dry_tag}Passed to Muse: send {label} to {target}. I send nothing myself, Muse sends it from horderewards and will report back.")
+            log_line(f"REWARD REQUEST by Byron: send {label} to {target} - Muse to send from horderewards" + (" [DRY RUN]" if DRY_RUN else ""))
+            await self.report(f"REWARD REQUEST by Byron: send {label} to {target}. Muse to send from horderewards." + (" [DRY RUN]" if DRY_RUN else ""))
             return
 
         # Listening / replying: only when spoken to directly.
@@ -496,6 +677,8 @@ class Marrow(discord.Client):
         now = asyncio.get_event_loop().time()
         last = _last_chat_at.get(message.channel.id, 0.0)
         if now - last < 15:
+            return
+        if not _cooldown_ok("chat-user", message.author.id, 5):
             return
         _last_chat_at[message.channel.id] = now
         lowered = text.lower()
