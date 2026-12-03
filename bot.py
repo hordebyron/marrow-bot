@@ -193,17 +193,22 @@ PUZZLE_CHANNEL_ID = int((CONFIG.get("allowed_channel_ids") or [0])[0] or 0)
 _last_chat_at = {}
 
 CHAT_REPLIES = [
-    (("clown", "monday"), "Monday 16 Nov, 1pm CST: Horde's Clown #1, free for 24 hours on WAX, 1 per wallet, for Tony and the founders first."),
-    (("imcollectibles", "free drop", "generative"), "Same day, Monday 16 Nov: a free generative drop on IMCollectibles on XRP, free for holders of both Big Paws and Lost in Contemplation."),
-    (("colour me", "color me", "contest"), "Colour Me contest: colour a page yourself, no AI, post it and drop the link in a Ko-fi comment. Ends 20 November. Prize is a small sticker / print pack."),
-    (("ko-fi", "kofi", "coffee"), "Byron's Ko-fi is ko-fi.com/artistbyron, home base for Loot Crates, memberships and the Colour Me contest."),
-    (("loot crate", "crate"), "Horde Loot Crates: last one of the year, orders until near end of November, shipping first two weeks of December. His merch team can do 50 a month."),
+    (("conqueror", "new drop"), "Conqueror launches today, 3 Dec at 2pm EST. Free for registered members for 24 hours, one per person, pick WAX, XRP or Base. Then paid until 6 Dec, when the price doubles. artistbyron.ca"),
+    (("mogging",), "Mogging is live now, free for members until today 2pm, then paid. 20 editions, pick WAX, XRP or Base. artistbyron.ca"),
+    (("natterers", "nattering"), "The Nattering Natterers are paid now, the free window ended 2 Dec. 300 WAX / 1,900 DHC / 1.05 XRP. artistbyron.ca"),
+    (("clown",), "Horde's Clown #1 was 16 Nov, free for Tony and the founders. That one is done. The new drop is Conqueror, launching today at 2pm. artistbyron.ca"),
+    (("colour me", "color me", "contest"), "Colour Me contest: the entries are in and Byron is picking the winner. Prize is a sticker and print pack."),
+    (("ko-fi", "kofi", "coffee"), "Byron's Ko-fi is ko-fi.com/artistbyron, home base for tips and the community."),
     (("want on the list", "whitelist", "on the list"), "Want on the list? Tell me your WAX name here, like 'Hey Marrow my WAX is yourname.wam', and I will write it down for Muse to add you to the drop whitelist."),
     (("who are you", "what are you", "your name"), "I am Marrow, Byron's little helper zombie. I listen here, pass reward requests to Muse, and take WAX names for the list. Byron is the artist, I am just the zombie in the corner."),
-    (("help", "what can you do"), "Say 'Hey Marrow' and ask me about Monday, Colour Me, Ko-fi or Loot Crates. To get on the list, say 'Hey Marrow my WAX is yourname.wam'. Rewards are Byron-only."),
+    (("help", "what can you do"), "Say 'Hey Marrow' and ask me about the new drop, Ko-fi, or getting on the list. To get on the list, say 'Hey Marrow my WAX is yourname.wam'. Rewards are Byron-only."),
 ]
 
-CHAT_FALLBACK = "I am still learning, so I only know Horde stuff, Monday, Colour Me, Ko-fi, Loot Crates. For anything else, ask Byron."
+CHAT_FALLBACKS = [
+    "I only know Horde stuff, ask me about the new drop, Ko-fi, or getting on the list. Anything else, ask Byron.",
+    "Not sure on that one. Try asking me about the new drop, or ask Byron.",
+    "That is beyond my little zombie brain. The new drop launches today at 2pm, if that helps.",
+]
 
 # Random replies for a plain "hey Marrow" / "Marrow what's up?" with no topic.
 GREETINGS = [
@@ -489,7 +494,7 @@ class Marrow(discord.Client):
             return
         reply = next(
             (r for keys, r in CHAT_REPLIES if any(k in lowered for k in keys)),
-            CHAT_FALLBACK,
+            random.choice(CHAT_FALLBACKS),
         )
         await message.reply(reply)
 
